@@ -1,0 +1,11 @@
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pyserial>=3.5
+adafruit-circuitpython-dht>=4.0.0
+RPi.GPIO>=0.7.1
+supabase>=2.3.0
+opencv-python-headless>=4.9.0
+numpy>=1.24.0
+python-multipart>=0.0.9
+python-dotenv>=1.0.0
+pyaudio>=0.2.14
