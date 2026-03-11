@@ -19,6 +19,7 @@ Run:
 """
 
 import asyncio
+import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -32,8 +33,42 @@ import buzzer
 import camera
 import config
 import db
+import gsm
 import sensors
 import stream
+
+# ── Internet connectivity helpers ────────────────────────────
+
+_internet_up: bool        = True   # tracks last known connectivity state
+_last_offline_sms: float  = 0.0    # monotonic timestamp of last offline SMS
+
+
+def _is_internet_up(host: str = "8.8.8.8", port: int = 53, timeout: float = 3.0) -> bool:
+    """Quick TCP probe to Google DNS — no HTTP overhead."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _build_offline_sms(s, noise: float | None, cam) -> str:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lat  = f"{s.gps_lat:.4f}"  if s.gps_lat  is not None else "N/A"
+    lon  = f"{s.gps_lon:.4f}"  if s.gps_lon  is not None else "N/A"
+    spd  = f"{s.gps_speed_kmh:.0f}" if s.gps_speed_kmh is not None else "N/A"
+    temp = f"{s.temp_c:.1f}"   if s.temp_c   is not None else "N/A"
+    hum  = f"{s.humidity:.0f}" if s.humidity  is not None else "N/A"
+    gas  = f"{s.gas_raw} ({s.gas_quality})" if s.gas_raw is not None else "N/A"
+    ndb  = f"{noise:.0f}dB"    if noise       is not None else "N/A"
+    danger = f" !DANGER:{cam.danger_class}" if cam.danger else ""
+    return (
+        f"[{config.BUS_ID}] OFFLINE {ts}\n"
+        f"GPS:{lat},{lon} {spd}km/h\n"
+        f"Gas:{gas} T:{temp}C Hum:{hum}%\n"
+        f"Noise:{ndb}{danger}"
+    )[:160]
+
 
 # ── Event de-duplication ─────────────────────────────────────
 
@@ -52,12 +87,28 @@ def _can_emit(key: str) -> bool:
 # ── Background telemetry + alert loop ────────────────────────
 
 async def _telemetry_loop() -> None:
+    global _internet_up, _last_offline_sms
     while True:
         await asyncio.sleep(config.TELEMETRY_INTERVAL_S)
 
         s     = sensors.get_state()
         noise = audio.get_noise_db()
         cam   = camera.get_state()
+
+        # ── Internet / GSM connectivity check ─────────────
+        now_mono   = time.monotonic()
+        net_online = _is_internet_up()
+        if not net_online:
+            since_last = now_mono - _last_offline_sms
+            if _internet_up or since_last >= config.GSM_SMS_INTERVAL_S:
+                # First drop (or periodic reminder) — send SMS
+                msg = _build_offline_sms(s, noise, cam)
+                # Run blocking serial I/O in a thread to not stall the loop
+                await asyncio.get_event_loop().run_in_executor(
+                    None, gsm.send_sms, msg
+                )
+                _last_offline_sms = now_mono
+        _internet_up = net_online
 
         # ── Persist telemetry ─────────────────────────────
         try:
@@ -135,9 +186,11 @@ async def lifespan(_: FastAPI):
     audio.start()
     camera.start()
     stream.start()
+    await asyncio.get_event_loop().run_in_executor(None, gsm.init)
     task = asyncio.create_task(_telemetry_loop())
     yield
     task.cancel()
+    gsm.close()
     stream.stop()
     camera.stop()
     audio.stop()

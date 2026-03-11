@@ -93,6 +93,7 @@ _last_jpeg: Optional[bytes] = None
 _jpeg_lock = threading.Lock()
 _stop_ev   = threading.Event()
 _thread: Optional[threading.Thread] = None
+_last_det_list: list = []
 
 
 def get_state() -> DetectionState:
@@ -156,9 +157,10 @@ def _loop(stop: threading.Event) -> None:
     # Use integer index with explicit V4L2 backend
     cap = cv2.VideoCapture(config.CAMERA_INDEX, cv2.CAP_V4L2)
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    cap.set(cv2.CAP_PROP_FPS, 15)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_HEIGHT)
+    cap.set(cv2.CAP_PROP_FPS, config.CAMERA_FPS)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, config.CAMERA_BUFFER_SIZE)
 
     if not cap.isOpened():
         import logging
@@ -169,55 +171,67 @@ def _loop(stop: threading.Event) -> None:
         return
 
     consecutive = 0
+    frame_idx = 0
+    detect_every = max(1, config.DETECTION_EVERY_N_FRAMES)
+    target_frame_time = 1.0 / max(1, config.CAMERA_FPS)
 
     while not stop.is_set():
+        frame_started = time.monotonic()
         ret, frame = cap.read()
         if not ret:
-            time.sleep(0.2)
+            time.sleep(0.05)
             continue
 
         h, w = frame.shape[:2]
 
-        # MobileNet-SSD expects 300×300, mean subtraction (127.5, 127.5, 127.5)
-        blob = cv2.dnn.blobFromImage(
-            cv2.resize(frame, (300, 300)),
-            scalefactor=0.007843,
-            size=(300, 300),
-            mean=127.5,
-        )
-        net.setInput(blob)
-        detections = net.forward()   # shape: (1, 1, 200, 7)
-
         _draw_zone(frame)
 
-        in_zone    = False
+        det_list = _last_det_list
+        if frame_idx % detect_every == 0:
+            # MobileNet-SSD expects 300×300, mean subtraction (127.5, 127.5, 127.5)
+            blob = cv2.dnn.blobFromImage(
+                cv2.resize(frame, (300, 300)),
+                scalefactor=0.007843,
+                size=(300, 300),
+                mean=127.5,
+            )
+            net.setInput(blob)
+            detections = net.forward()   # shape: (1, 1, 200, 7)
+
+            det_list = []
+            for i in range(detections.shape[2]):
+                conf_val = float(detections[0, 0, i, 2])
+                if conf_val < CONF_THRESHOLD:
+                    continue
+                cls_id = int(detections[0, 0, i, 1])
+                if cls_id not in DANGER_CLASSES:
+                    continue
+
+                x1 = int(detections[0, 0, i, 3] * w)
+                y1 = int(detections[0, 0, i, 4] * h)
+                x2 = int(detections[0, 0, i, 5] * w)
+                y2 = int(detections[0, 0, i, 6] * h)
+                det_list.append({
+                    "class": DANGER_CLASSES[cls_id],
+                    "conf": round(conf_val, 2),
+                    "bbox": [x1, y1, x2, y2],
+                })
+            _last_det_list[:] = det_list
+
+        in_zone = False
         zone_class = ""
-        det_list   = []
-
-        for i in range(detections.shape[2]):
-            conf_val = float(detections[0, 0, i, 2])
-            if conf_val < CONF_THRESHOLD:
-                continue
-            cls_id = int(detections[0, 0, i, 1])
-            if cls_id not in DANGER_CLASSES:
-                continue
-
-            # Bounding box in pixel coords
-            x1 = int(detections[0, 0, i, 3] * w)
-            y1 = int(detections[0, 0, i, 4] * h)
-            x2 = int(detections[0, 0, i, 5] * w)
-            y2 = int(detections[0, 0, i, 6] * h)
-            xyxy  = [x1, y1, x2, y2]
-            label = DANGER_CLASSES[cls_id]
-            det_list.append({"class": label, "conf": round(conf_val, 2), "bbox": xyxy})
-
-            hit   = _in_danger_zone(xyxy, w, h)
+        for det in det_list:
+            x1, y1, x2, y2 = det["bbox"]
+            label = det["class"]
+            conf_val = float(det["conf"])
+            xyxy = [x1, y1, x2, y2]
+            hit = _in_danger_zone(xyxy, w, h)
             color = (0, 0, 255) if hit else (0, 255, 0)
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.putText(frame, f"{label} {conf_val:.0%}",
                         (x1, max(y1 - 5, 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
             if hit:
-                in_zone    = True
+                in_zone = True
                 zone_class = label
 
         consecutive = consecutive + 1 if in_zone else max(0, consecutive - 1)
@@ -234,15 +248,18 @@ def _loop(stop: threading.Event) -> None:
             _state.danger_frame_count = consecutive
             _state.detections         = det_list[:10]
 
-        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, config.CAMERA_JPEG_QUALITY])
         with _jpeg_lock:
             _last_jpeg = buf.tobytes()
 
         # Push raw BGR frame for the stream module
         with _frame_queue_lock:
             _frame_queue.append((h, w, frame.tobytes()))
+        frame_idx += 1
 
-        time.sleep(0.01)
+        elapsed = time.monotonic() - frame_started
+        if elapsed < target_frame_time:
+            time.sleep(target_frame_time - elapsed)
 
     cap.release()
 
